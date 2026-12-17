@@ -7,7 +7,8 @@
  *   (el servidor vuelve a validar igual).
  * - Foto opcional: se toma con la cámara en vivo (no hay acceso a galería)
  *   y se adjunta a la siguiente marca.
- * - Al marcar: pide ubicación precisa → envía todo a la Server Action.
+ * - Al marcar: huella → ubicación precisa → envío a /api/marcar, cada paso
+ *   con un tiempo máximo (antes, con mala señal, quedaba cargando sin fin).
  * - Si la persona no da permiso de ubicación, la marca se envía igual y queda
  *   "en revisión" (la ley no permite bloquearla).
  *
@@ -16,7 +17,8 @@
 
 import Image from "next/image";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { startAuthentication } from "@simplewebauthn/browser";
+import { useRouter } from "next/navigation";
+import { startAuthentication, WebAuthnAbortService } from "@simplewebauthn/browser";
 import type { PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser";
 import {
   CalendarClock,
@@ -42,11 +44,9 @@ import {
   type ResultadoMarcaje,
   type TipoEvento,
 } from "@/lib/asistencia";
-import { registrarMarcaje } from "./actions";
 import { cerrarSesion } from "@/app/login/actions";
 import { CamaraFoto } from "./CamaraFoto";
 import { ActivarHuella } from "./ActivarHuella";
-import { prepararVerificacion } from "./identidad-actions";
 
 const ZONA = "America/Santiago";
 
@@ -86,6 +86,94 @@ type Fase = "libre" | "identidad" | "ubicando" | "enviando";
 /** Las opciones de huella se renuevan antes de que venza el desafío (5 min). */
 const RENOVAR_OPCIONES_MS = 4 * 60_000;
 
+/**
+ * Límites de espera. Antes no había ninguno: con mala señal (o si el celular
+ * no respondía a la huella/GPS) el botón quedaba girando para siempre.
+ */
+const LIMITE_HUELLA_MS = 60_000;
+const LIMITE_UBICACION_MS = 20_000;
+const LIMITE_ENVIO_MS = 30_000;
+const LIMITE_OPCIONES_MS = 8_000;
+
+/** Espera una promesa, pero como máximo `ms`; si no, entrega `alVencer`. */
+function conLimite<T>(promesa: Promise<T>, ms: number, alVencer: T): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const id = setTimeout(() => resolve(alVencer), ms);
+    promesa.then(
+      (v) => {
+        clearTimeout(id);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(id);
+        reject(e);
+      },
+    );
+  });
+}
+
+/** fetch que se corta solo después de `ms`. */
+async function fetchConLimite(url: string, init: RequestInit, ms: number): Promise<Response> {
+  const control = new AbortController();
+  const id = setTimeout(() => control.abort(), ms);
+  try {
+    return await fetch(url, { ...init, signal: control.signal, cache: "no-store" });
+  } finally {
+    clearTimeout(id);
+  }
+}
+
+/** Pide al servidor el desafío para la huella (null si no se pudo). */
+async function pedirOpciones(): Promise<PublicKeyCredentialRequestOptionsJSON | null> {
+  try {
+    const r = await fetchConLimite("/api/identidad/opciones", {}, LIMITE_OPCIONES_MS);
+    if (!r.ok) return null;
+    const { opciones } = (await r.json()) as { opciones: PublicKeyCredentialRequestOptionsJSON | null };
+    return opciones;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Deja constancia de un intento que no se guardó. sendBeacon llega aunque
+ * la persona cierre la página; no se espera respuesta.
+ */
+function avisarIntento(tipo: TipoEvento, motivo: string) {
+  try {
+    const cuerpo = JSON.stringify({ tipo, motivo });
+    const enviado =
+      typeof navigator.sendBeacon === "function" &&
+      navigator.sendBeacon("/api/marcar/intento", new Blob([cuerpo], { type: "application/json" }));
+    if (!enviado) {
+      fetch("/api/marcar/intento", {
+        method: "POST",
+        body: cuerpo,
+        headers: { "Content-Type": "application/json" },
+        keepalive: true,
+      }).catch(() => {});
+    }
+  } catch {
+    // es solo un registro de apoyo
+  }
+}
+
+type Envio =
+  | { estado: "respuesta"; resultado: ResultadoMarcaje }
+  | { estado: "demora" }
+  | { estado: "sin_conexion" };
+
+/** Envía la marca al servidor, con límite de espera. */
+async function enviarMarca(fd: FormData): Promise<Envio> {
+  try {
+    const r = await fetchConLimite("/api/marcar", { method: "POST", body: fd }, LIMITE_ENVIO_MS);
+    const resultado = (await r.json()) as ResultadoMarcaje;
+    return { estado: "respuesta", resultado };
+  } catch (e) {
+    return (e as { name?: string })?.name === "AbortError" ? { estado: "demora" } : { estado: "sin_conexion" };
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Geolocalización del navegador envuelta en una promesa
 // ---------------------------------------------------------------------------
@@ -95,6 +183,15 @@ type LecturaNavegador =
   | { ok: false; motivo: string };
 
 function leerUbicacion(): Promise<LecturaNavegador> {
+  // El "timeout" del navegador no cuenta el tiempo del aviso de permiso ni
+  // algunos GPS que nunca responden: por eso hay un límite propio.
+  return conLimite(leerUbicacionNavegador(), LIMITE_UBICACION_MS, {
+    ok: false,
+    motivo: "La ubicación tardó demasiado. Se registró sin ubicación.",
+  });
+}
+
+function leerUbicacionNavegador(): Promise<LecturaNavegador> {
   return new Promise((resolve) => {
     if (!("geolocation" in navigator)) {
       resolve({ ok: false, motivo: "Este navegador no soporta ubicación." });
@@ -147,6 +244,7 @@ export function MarcajePanel({
   /** "08:30 a 14:00 · Semana A", "Hoy no tienes turno" o null si no tiene horario */
   horarioHoy: string | null;
 }) {
+  const router = useRouter();
   const [fase, setFase] = useState<Fase>("libre");
   const [tipoActivo, setTipoActivo] = useState<TipoEvento | null>(null);
   const [resultado, setResultado] = useState<ResultadoMarcaje | null>(null);
@@ -158,12 +256,8 @@ export function MarcajePanel({
 
   const renovarOpciones = useCallback(async () => {
     if (!huellaActiva) return;
-    try {
-      const datos = await prepararVerificacion();
-      opcionesRef.current = datos ? { datos, en: Date.now() } : null;
-    } catch {
-      opcionesRef.current = null;
-    }
+    const datos = await pedirOpciones();
+    opcionesRef.current = datos ? { datos, en: Date.now() } : null;
   }, [huellaActiva]);
 
   useEffect(() => {
@@ -215,19 +309,30 @@ export function MarcajePanel({
           await renovarOpciones();
           op = opcionesRef.current;
         }
-        if (!op) throw new Error("sin-opciones");
-        const respuesta = await startAuthentication({ optionsJSON: op.datos });
+        if (!op) throw Object.assign(new Error("sin-opciones"), { name: "SinOpciones" });
+        const respuesta = await conLimite(
+          startAuthentication({ optionsJSON: op.datos }),
+          LIMITE_HUELLA_MS,
+          null,
+        );
+        if (!respuesta) {
+          WebAuthnAbortService.cancelCeremony();
+          throw Object.assign(new Error("demora"), { name: "Demora" });
+        }
         identidad = JSON.stringify(respuesta);
         opcionesRef.current = null; // el desafío es de un solo uso
       } catch (e) {
         const nombreError = (e as { name?: string })?.name;
-        setResultado({
-          ok: false,
-          mensaje:
-            nombreError === "NotAllowedError"
-              ? "No se confirmó tu huella o rostro. Toca el botón otra vez."
-              : "No se pudo usar la huella en este momento. Toca el botón otra vez.",
-        });
+        const mensaje =
+          nombreError === "NotAllowedError"
+            ? "No se confirmó tu huella o rostro. Toca el botón otra vez."
+            : nombreError === "SinOpciones"
+              ? "Sin conexión para preparar la huella. Revisa tu señal o Wi-Fi y toca el botón otra vez."
+              : nombreError === "Demora"
+                ? "La huella tardó demasiado. Toca el botón otra vez."
+                : "No se pudo usar la huella en este momento. Toca el botón otra vez.";
+        setResultado({ ok: false, mensaje });
+        avisarIntento(tipo, `${mensaje} (${nombreError ?? "error"})`);
         setFase("libre");
         setTipoActivo(null);
         renovarOpciones();
@@ -252,17 +357,27 @@ export function MarcajePanel({
     if (foto) fd.set("foto", foto.blob, "foto.jpg");
     if (identidad) fd.set("identidad", identidad);
 
-    try {
-      const r = await registrarMarcaje(fd);
-      setResultado(r);
-      if (r.ok) quitarFoto(); // la foto ya se usó
-    } catch {
-      setResultado({ ok: false, mensaje: "Sin conexión con el servidor. Intenta otra vez." });
-    } finally {
-      setFase("libre");
-      setTipoActivo(null);
-      renovarOpciones(); // nuevo desafío para la próxima marca
+    const envio = await enviarMarca(fd);
+    if (envio.estado === "respuesta") {
+      setResultado(envio.resultado);
+      if (envio.resultado.ok) quitarFoto(); // la foto ya se usó
+    } else if (envio.estado === "demora") {
+      // Puede que la marca SÍ se haya guardado y solo la respuesta no llegó.
+      setResultado({
+        ok: false,
+        mensaje:
+          "No tuvimos respuesta a tiempo (señal débil). Revisa si tu marca aparece con su hora; si no, toca el botón otra vez.",
+      });
+      avisarIntento(tipo, `Sin respuesta del servidor en ${LIMITE_ENVIO_MS / 1000} s`);
+    } else {
+      setResultado({ ok: false, mensaje: "Sin conexión con el servidor. Revisa tu señal o Wi-Fi e intenta otra vez." });
+      avisarIntento(tipo, "Sin conexión con el servidor");
     }
+
+    setFase("libre");
+    setTipoActivo(null);
+    router.refresh(); // actualiza las marcas de hoy y los botones
+    renovarOpciones(); // nuevo desafío para la próxima marca
   }
 
   const horaDe = {

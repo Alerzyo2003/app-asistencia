@@ -42,6 +42,14 @@ export async function proxy(request: NextRequest) {
   const ruta = request.nextUrl.pathname;
   const esPublica = RUTAS_PUBLICAS.some((r) => ruta.startsWith(r));
 
+  // Las rutas /api las usa el celular con fetch: responder JSON, no redirigir.
+  if (!user && ruta.startsWith("/api/")) {
+    return NextResponse.json(
+      { ok: false, mensaje: "Tu sesión expiró. Vuelve a iniciar sesión." },
+      { status: 401 },
+    );
+  }
+
   if (!user && !esPublica) {
     const url = request.nextUrl.clone();
     url.pathname = "/login";
